@@ -154,10 +154,14 @@ class InvalidColumnError(DataException):
         missing_columns: list[str],
         identified_columns: Optional[list[str]] = None,
         expected_columns: Optional[list[str]] = None,
+        side: Optional[str] = None,
     ) -> None:
         identified = identified_columns or []
         expected = expected_columns or []
-        parts = [f"数据文件缺少必要列: {missing_columns}"]
+        # side 用来点明是哪一侧（多源对账里台账和流水是两份文件）：
+        # 不写清楚，调用方会拿另一侧的实际列名去对，越查越糊涂
+        prefix = f"{side}数据文件缺少必要列" if side else "数据文件缺少必要列"
+        parts = [f"{prefix}: {missing_columns}"]
         if identified:
             parts.append(f"已识别的列: {identified}")
         if expected:
@@ -169,6 +173,33 @@ class InvalidColumnError(DataException):
                 "missing_columns": missing_columns,
                 "identified_columns": identified,
                 "expected_columns": expected,
+                **({"side": side} if side else {}),
+            },
+        )
+
+
+class DuplicateColumnError(DataException):
+    """同一列名在一份文件里出现多次——取哪一列都可能是错的"""
+
+    def __init__(
+        self,
+        duplicated_columns: list[str],
+        identified_columns: Optional[list[str]] = None,
+        side: Optional[str] = None,
+    ) -> None:
+        identified = identified_columns or []
+        prefix = f"{side}数据文件列名重复" if side else "数据文件列名重复"
+        parts = [f"{prefix}: {duplicated_columns}"]
+        if identified:
+            parts.append(f"已识别的列: {identified}")
+        parts.append("无法确定该用哪一列，请在导出时去掉重复列")
+        super().__init__(
+            message="；".join(parts),
+            error_code="DAT-0103",
+            details={
+                "duplicated_columns": duplicated_columns,
+                "identified_columns": identified,
+                **({"side": side} if side else {}),
             },
         )
 
