@@ -33,7 +33,7 @@ from insurance_audit.audit.crosscheck import (
     crosscheck,
 )
 from insurance_audit.utils.config import MappingProfile
-from insurance_audit.utils.exceptions import InvalidColumnError
+from insurance_audit.utils.exceptions import DuplicateColumnError, InvalidColumnError
 
 
 def _ledger(rows: list[dict[str, object]]) -> pd.DataFrame:
@@ -973,6 +973,79 @@ class TestStatusConsistency:
         assert detail.iloc[0]["状态一致"] == "否"
         assert "退票" in str(detail.iloc[0]["说明"])
 
+    def test_timeline_decides_final_status_not_file_order(self) -> None:
+        """配了 timeline 时按业务时间排先后，导出顺序反过来结论也一样"""
+        rows = [
+            {
+                "保单号": "CL9900100",
+                "赔案号": "C001",
+                "实际赔付金额": 500.00,
+                "案件状态": "退票",
+                "报案日期": "2024-01-01",
+            },
+            {
+                "保单号": "CL9900100",
+                "赔案号": "C001",
+                "实际赔付金额": 500.00,
+                "案件状态": "成功",
+                "报案日期": "2024-01-02",
+            },
+        ]
+        payment = pd.DataFrame(
+            [
+                {
+                    "保单号": "CL9900100",
+                    "赔案号": "C001",
+                    "实际赔付金额": 1000.00,
+                    "案件状态": "成功",
+                    "报案日期": "2024-01-09",
+                }
+            ]
+        )
+        profile = MappingProfile(timeline=("报案日期",))
+
+        forward, _ = crosscheck(pd.DataFrame(rows), payment, profile=profile)
+        backward, _ = crosscheck(pd.DataFrame(rows[::-1]), payment, profile=profile)
+
+        assert forward.iloc[0]["状态一致"] == "是", "01-02 是最后一条，最终状态是成功"
+        assert backward.iloc[0]["状态一致"] == "是", "文件顺序不该改变结论"
+        assert forward.iloc[0]["对账结果"] == RESULT_MATCHED
+
+    def test_without_timeline_warns_when_group_has_multiple_rows(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """没配 timeline 时组内多笔只能按行序，得把这件事说出来"""
+        ledger = _ledger(
+            [
+                {"保单号": "CL1", "赔案号": "C1", "实际赔付金额": 500.00, "案件状态": "成功"},
+                {"保单号": "CL1", "赔案号": "C1", "实际赔付金额": 500.00, "案件状态": "退票"},
+            ]
+        )
+        payment = _payment(
+            [{"保单号": "CL1", "赔案号": "C1", "实际赔付金额": 1000.00, "案件状态": "成功"}]
+        )
+
+        with caplog.at_level("WARNING"):
+            crosscheck(ledger, payment)
+
+        assert any("timeline" in message for message in caplog.messages)
+
+    def test_without_timeline_single_row_group_does_not_warn(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """单笔往返不需要排先后，别吓人"""
+        ledger = _ledger(
+            [{"保单号": "CL1", "赔案号": "C1", "实际赔付金额": 1000.00, "案件状态": "已结案"}]
+        )
+        payment = _payment(
+            [{"保单号": "CL1", "赔案号": "C1", "实际赔付金额": 1000.00, "案件状态": "成功"}]
+        )
+
+        with caplog.at_level("WARNING"):
+            crosscheck(ledger, payment)
+
+        assert not any("timeline" in message for message in caplog.messages)
+
 
 class TestKeyConfiguration:
     """主键与容差可配"""
@@ -1240,6 +1313,89 @@ class TestKeyNormalization:
         row = detail.iloc[0]
         assert row["保单号"] == "P / 1"
         assert row["赔案号"] == "C001"
+
+    def test_timestamp_key_matches_text_date(self) -> None:
+        """日期型主键不能被 str() 成 "2024-01-01 00:00:00" 而与文本对不上
+
+        直接调 crosscheck 传未过 reader 的 DataFrame 时很常见（Excel 读出来就是
+        Timestamp）；reader._normalize_dates 只在走 read_table 时统一成字符串。
+        """
+        ledger = pd.DataFrame(
+            {
+                "保单号": ["CL9900100"],
+                "报案日期": [pd.Timestamp("2024-01-01")],
+                "实际赔付金额": [100.00],
+            }
+        )
+        payment = pd.DataFrame(
+            {
+                "保单号": ["CL9900100"],
+                "报案日期": ["2024-01-01"],
+                "实际赔付金额": [100.00],
+            }
+        )
+
+        detail, summary = crosscheck(ledger, payment, keys=["保单号", "报案日期"])
+
+        assert len(detail) == 1, "同一笔被拆成两条孤岛了"
+        assert detail.iloc[0]["对账结果"] == RESULT_MATCHED
+        assert summary.matched_groups == 1
+
+    def test_timestamp_with_time_keeps_time_part(self) -> None:
+        """带时分秒的不该被截成日期（那会把同一天不同时刻的两笔合成一笔）"""
+        ledger = pd.DataFrame(
+            {
+                "保单号": ["CL9900100"],
+                "报案日期": [pd.Timestamp("2024-01-01 10:30:00")],
+                "实际赔付金额": [100.00],
+            }
+        )
+        payment = pd.DataFrame(
+            {
+                "保单号": ["CL9900100"],
+                "报案日期": ["2024-01-01 10:30:00"],
+                "实际赔付金额": [100.00],
+            }
+        )
+
+        detail, _ = crosscheck(ledger, payment, keys=["保单号", "报案日期"])
+
+        assert len(detail) == 1
+        assert detail.iloc[0]["对账结果"] == RESULT_MATCHED
+
+
+class TestDuplicateColumns:
+    """同一列名在一份文件里出现多次：取哪一列都可能是错的，必须报出来"""
+
+    def test_duplicated_amount_column_raises_duplicate_error(self) -> None:
+        ledger = pd.DataFrame(
+            [["CL9900100", 100.00, 200.00]], columns=["保单号", "实际赔付金额", "实际赔付金额"]
+        )
+        payment = pd.DataFrame(
+            {"保单号": ["CL9900100"], "实际赔付金额": [300.00], "案件状态": ["成功"]}
+        )
+
+        with pytest.raises(DuplicateColumnError) as excinfo:
+            crosscheck(ledger, payment, keys=["保单号"])
+
+        assert "实际赔付金额" in str(excinfo.value)
+        assert excinfo.value.details["side"] == "台账"
+        assert excinfo.value.details["duplicated_columns"] == ["实际赔付金额"]
+        assert excinfo.value.error_code == "DAT-0103"
+
+    def test_duplicated_key_column_raises_duplicate_error(self) -> None:
+        ledger = pd.DataFrame(
+            [["CL9900100", "CL9900101", "C001", 100.00]],
+            columns=["保单号", "保单号", "赔案号", "实际赔付金额"],
+        )
+        payment = _payment(
+            [{"保单号": "CL9900100", "赔案号": "C001", "实际赔付金额": 100.00, "案件状态": "成功"}]
+        )
+
+        with pytest.raises(DuplicateColumnError) as excinfo:
+            crosscheck(ledger, payment)
+
+        assert excinfo.value.details["duplicated_columns"] == ["保单号"]
 
 
 class TestDuplicateKeySemantics:

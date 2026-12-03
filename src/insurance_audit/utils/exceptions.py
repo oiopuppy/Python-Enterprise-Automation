@@ -178,6 +178,32 @@ class InvalidColumnError(DataException):
         )
 
 
+class DuplicateColumnError(DataException):
+    """同一列名在一份文件里出现多次——取哪一列都可能是错的"""
+
+    def __init__(
+        self,
+        duplicated_columns: list[str],
+        identified_columns: Optional[list[str]] = None,
+        side: Optional[str] = None,
+    ) -> None:
+        identified = identified_columns or []
+        prefix = f"{side}数据文件列名重复" if side else "数据文件列名重复"
+        parts = [f"{prefix}: {duplicated_columns}"]
+        if identified:
+            parts.append(f"已识别的列: {identified}")
+        parts.append("无法确定该用哪一列，请在导出时去掉重复列")
+        super().__init__(
+            message="；".join(parts),
+            error_code="DAT-0103",
+            details={
+                "duplicated_columns": duplicated_columns,
+                "identified_columns": identified,
+                **({"side": side} if side else {}),
+            },
+        )
+
+
 class DataValidationError(DataException):
     """数据内容不合法"""
 

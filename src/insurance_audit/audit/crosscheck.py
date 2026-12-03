@@ -33,6 +33,7 @@
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Optional, Union
@@ -42,7 +43,7 @@ from pydantic import BaseModel, Field
 
 from insurance_audit.models.claim import tolerance_for
 from insurance_audit.utils.config import MappingProfile, load_profile, settings
-from insurance_audit.utils.exceptions import InvalidColumnError
+from insurance_audit.utils.exceptions import DuplicateColumnError, InvalidColumnError
 from insurance_audit.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -161,13 +162,19 @@ _INTEGER_LIKE_TEXT = re.compile(r"[+-]?\d+\.0+")
 
 @dataclass(frozen=True)
 class _SideRow:
-    """一侧的一行：来源行号 + 主键（匹配用 tuple）+ 展示用主键 + 金额 + 状态"""
+    """一侧的一行：来源行号 + 主键（匹配用 tuple）+ 展示用主键 + 金额 + 状态
+
+    ``timeline`` 是 ``profile.timeline`` 里声明的业务时间字段的值（按字段顺序拼成
+    tuple），只用来给同一组内的多笔记录排出「谁在前谁在后」。文件里没配 timeline
+    时它是空元组，此时退回按表格行序判断先后。
+    """
 
     row_no: int
     key: tuple[str, ...]
     display: tuple[str, ...]
     amount: Decimal
     status: str = ""
+    timeline: tuple[str, ...] = ()
 
 
 # =============================================================================
@@ -232,6 +239,17 @@ def _to_key_text(value: Any) -> Optional[str]:
         if value == value.to_integral_value():
             return str(int(value))
         return str(value)
+    # 日期类主键：Excel 读出来是 Timestamp("2024-01-01 00:00:00")，另一侧常常是
+    # 文本 "2024-01-01"，不归一就会把同一笔拆成两条孤岛（实测 keys=["保单号","报案日期"]
+    # 时 1 台账 + 1 流水变成 ledger_only + payment_only）。零点的时间戳按日期输出。
+    if isinstance(value, (pd.Timestamp, datetime)):
+        if pd.isna(value):
+            return None
+        if value.hour or value.minute or value.second or value.microsecond:
+            return value.isoformat(sep=" ")
+        return value.strftime("%Y-%m-%d")
+    if isinstance(value, date):
+        return value.strftime("%Y-%m-%d")
     text = str(value).strip()
     if text.lower() in _EMPTY_KEY_TEXTS:
         return None
@@ -254,6 +272,15 @@ def _display_key_part(value: Any) -> Optional[str]:
         return None
     if isinstance(value, float) and pd.isna(value):
         return None
+    # 日期单元格按日期展示，别把零点写成「2024-01-01 00:00:00」
+    if isinstance(value, (pd.Timestamp, datetime)):
+        if pd.isna(value):
+            return None
+        if value.hour or value.minute or value.second or value.microsecond:
+            return value.isoformat(sep=" ")
+        return value.strftime("%Y-%m-%d")
+    if isinstance(value, date):
+        return value.strftime("%Y-%m-%d")
     text = str(value).strip()
     if text.lower() in _EMPTY_KEY_TEXTS:
         return None
@@ -277,11 +304,19 @@ def _require_columns(
     *,
     side: str,
 ) -> None:
-    """列缺失时抛 InvalidColumnError，报错要写明是哪一侧、缺哪一列
+    """列缺失或列名重复时抛错，报错要写明是哪一侧、缺/重哪一列
 
     ``identified_columns`` 必须取**这一侧**的实际列名：两侧是两份文件，
     拿台账的列去解释流水缺列，会让人以为文件里明明有该列。
     """
+    duplicated = [name for name in columns if list(df.columns).count(name) > 1]
+    if duplicated:
+        # 同一列名出现两次时 df[name] 返回 DataFrame：金额拿到整列、主键拿到的
+        # 是 Series 的 repr，最后只会变成一句看不懂的「金额不可用」。这属于
+        # 表头问题，必须在一开始就点明（实测原实现把整列文本塞进 issues）。
+        raise DuplicateColumnError(
+            duplicated, identified_columns=[str(name) for name in df.columns], side=side
+        )
     missing = [name for name in columns if name not in df.columns]
     if missing:
         raise InvalidColumnError(
@@ -299,15 +334,20 @@ def _prepare_side(
     key_fields: Sequence[str],
     amount_field: str,
     status_field: Optional[str],
+    timeline_fields: Sequence[str] = (),
 ) -> tuple[list[_SideRow], list[dict[str, Any]]]:
     """把一侧 DataFrame 拆成有效行与脏数据清单
 
     主键为空、金额不可用的行不会抛异常，而是进 issues（带来源行号与原因）。
     来源行号按「表头占第 1 行」计算，与 ``reconciler`` 的口径一致：取 DataFrame
     索引 + 2，而不是 enumerate 的序号 —— 上游做过过滤/重排时，序号会指错行。
+
+    ``timeline_fields`` 取自 ``profile.timeline``，用来给同一组内的多笔记录排出
+    业务先后（见 ``_final_status``）；缺这些列时按空 tuple 处理，退回文件行序。
     """
     rows: list[_SideRow] = []
     issues: list[dict[str, Any]] = []
+    timeline_available = [name for name in timeline_fields if name in df.columns]
 
     for position, (idx, raw_row) in enumerate(df.iterrows()):
         row_no = _row_number(idx, position)
@@ -330,18 +370,31 @@ def _prepare_side(
 
         amount = _to_decimal(raw_row[amount_field])
         if amount is None:
+            raw_amount = raw_row[amount_field]
+            if isinstance(raw_amount, (pd.Series, pd.DataFrame)):
+                # 同一列名在文件里出现多次时 df[col] 会给回一整列，str() 出来是
+                # 多行表格文本（实测「实际赔付金额    100\n实际赔付金额    200\n...」），
+                # 看不出根因。这是表头重复，不是单行数据脏。
+                amount_text = f"列名重复：{amount_field} 在该侧出现多次，无法确定用哪一列"
+            else:
+                amount_text = str(raw_amount)
             issues.append(
                 {
                     "side": side,
                     "row": row_no,
                     "reason": ISSUE_INVALID_AMOUNT,
                     "key": key_text,
-                    "amount": str(raw_row[amount_field]),
+                    "amount": amount_text,
                 }
             )
             continue
 
         status = _to_status(raw_row[status_field]) if status_field is not None else ""
+        timeline = (
+            tuple(_to_key_text(raw_row[name]) or "" for name in timeline_available)
+            if timeline_available
+            else ()
+        )
         rows.append(
             _SideRow(
                 row_no=row_no,
@@ -349,6 +402,7 @@ def _prepare_side(
                 display=display_tuple,
                 amount=amount,
                 status=status,
+                timeline=timeline,
             )
         )
 
@@ -509,13 +563,26 @@ def _status_kind(status: str) -> Optional[str]:
 
 
 def _final_status(rows: Sequence[_SideRow]) -> str:
-    """组内「最终状态」：取最后一条填了状态的记录
+    """组内「最终状态」：取业务顺序上最后一条填了状态的记录
 
     不能用 ``any()`` 扫全组：退票后重付的组是「退票 + 已结案」，扫到那条
     退票就把整组当成 failed，跟流水已经成功的最终结果对不上，正常的退票重付
     反被报成状态差（实测三种形态全中）。重付/冲正后一切以最后一笔为准。
+
+    「最后一条」不能直接取文件行序：导出顺序由业务系统决定，同一份数据按时间
+    升序导和倒序导，结论会反过来（实测台账「成功 500 + 退票 500」升序导出报
+    状态差、倒序导出报一致）。所以组内每行都带 ``profile.timeline`` 声明的时间
+    字段时，按时间排序取最后一条；没配 timeline（或该组有行缺这个值）时退回
+    文件行序，并在 ``crosscheck`` 入口打一条 warn 提醒结论依赖导出顺序。
     """
-    for row in reversed(rows):
+    if not rows:
+        return ""
+    has_timeline = all(row.timeline and all(row.timeline) for row in rows)
+    if has_timeline:
+        ordered = sorted(rows, key=lambda row: (row.timeline, row.row_no))
+    else:
+        ordered = list(rows)
+    for row in reversed(ordered):
         if row.status:
             return row.status
     return ""
@@ -635,12 +702,18 @@ def crosscheck(
     _require_columns(ledger_df, list(key_fields) + [ledger_amount_field], side="台账")
     _require_columns(payment_df, list(key_fields) + [payment_amount_field], side="流水")
 
+    timeline_fields = tuple(active_profile.timeline) if active_profile is not None else ()
+    timeline_available = [
+        name for name in timeline_fields if name in ledger_df.columns and name in payment_df.columns
+    ]
+
     ledger_rows, ledger_issues = _prepare_side(
         ledger_df,
         side="台账",
         key_fields=key_fields,
         amount_field=ledger_amount_field,
         status_field=status_columns[0] if status_columns else None,
+        timeline_fields=timeline_available,
     )
     payment_rows, payment_issues = _prepare_side(
         payment_df,
@@ -648,6 +721,7 @@ def crosscheck(
         key_fields=key_fields,
         amount_field=payment_amount_field,
         status_field=status_columns[0] if status_columns else None,
+        timeline_fields=timeline_available,
     )
 
     if status_columns:
@@ -684,6 +758,20 @@ def crosscheck(
 
     ledger_groups = _group(ledger_rows)
     payment_groups = _group(payment_rows)
+
+    if status_columns and not timeline_available:
+        # 「组内最终状态」要靠业务时间排先后。没配 timeline 只能按文件行序取「最后一条」，
+        # 而导出顺序不由我们决定：同一份数据按时间升序导和倒序导会得出相反结论（实测
+        # 台账「成功 500 + 退票 500」升序报状态差、倒序报一致）。真出现同组多笔才提醒。
+        multi = any(
+            len(items) > 1 for items in list(ledger_groups.values()) + list(payment_groups.values())
+        )
+        if multi:
+            logger.warning(
+                "profile 未声明可用的 timeline（业务时间字段），组内多笔的状态比较只能"
+                "按文件行序取「最后一条」，导出顺序变化会改变结论；"
+                '建议在 profile 里写 timeline=["报案日期"] 这类字段。'
+            )
 
     # 先出台账的键，再出只在流水里出现的键，顺序稳定
     ordered_keys = list(ledger_groups)
