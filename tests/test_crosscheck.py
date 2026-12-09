@@ -30,6 +30,7 @@ from insurance_audit.audit.crosscheck import (
     RESULT_MATCHED,
     RESULT_PAYMENT_ONLY,
     RESULT_STATUS_DIFF,
+    _to_decimal,
     crosscheck,
 )
 from insurance_audit.utils.config import MappingProfile
@@ -1046,6 +1047,29 @@ class TestStatusConsistency:
 
         assert not any("timeline" in message for message in caplog.messages)
 
+    def test_partial_timeline_warns_about_falling_back_to_row_order(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """列在、但组内部分记录没填：整组退回行序，必须说出来"""
+        ledger = pd.DataFrame(
+            [
+                ["CL1", "C1", 500.00, "退票", "2024-01-01"],
+                ["CL1", "C1", 500.00, "已结案", ""],
+            ],
+            columns=["保单号", "赔案号", "实际赔付金额", "案件状态", "报案日期"],
+        )
+        payment = pd.DataFrame(
+            [["CL1", "C1", 1000.00, "成功", "2024-02-01"]],
+            columns=["保单号", "赔案号", "实际赔付金额", "案件状态", "报案日期"],
+        )
+        profile = MappingProfile(timeline=("报案日期",))
+
+        with caplog.at_level("WARNING"):
+            crosscheck(ledger, payment, profile=profile)
+
+        assert any("部分为空" in message for message in caplog.messages)
+        assert any("报案日期" in message for message in caplog.messages)
+
 
 class TestKeyConfiguration:
     """主键与容差可配"""
@@ -1198,6 +1222,28 @@ class TestKeyConfiguration:
 
         assert detail.iloc[0]["对账结果"] == RESULT_AMOUNT_DIFF
 
+    def test_negative_amounts_use_absolute_value_for_ratio(self) -> None:
+        """退款/冲正组的合计可能是负数，相对容差仍要按金额量级算"""
+        ledger = _ledger([{"保单号": "CL9900100", "赔案号": "C001", "实际赔付金额": -10000.00}])
+        payment = _payment([{"保单号": "CL9900100", "赔案号": "C001", "实际赔付金额": -10005.00}])
+
+        detail, _ = crosscheck(ledger, payment, tolerance_ratio=Decimal("0.001"))
+
+        assert detail.iloc[0]["对账结果"] == RESULT_MATCHED, (
+            "1 万元的 0.1% 是 10 元，5 元差异在容差内"
+        )
+
+    def test_zero_tolerance_still_matches_identical_amounts(self) -> None:
+        ledger = _ledger([{"保单号": "CL9900100", "赔案号": "C001", "实际赔付金额": 1000.00}])
+        payment = _payment([{"保单号": "CL9900100", "赔案号": "C001", "实际赔付金额": 1000.00}])
+
+        detail, _ = crosscheck(
+            ledger, payment, tolerance_absolute=Decimal("0"), tolerance_ratio=Decimal("0")
+        )
+
+        assert detail.iloc[0]["对账结果"] == RESULT_MATCHED, "容差为 0 时金额完全相同也算对上"
+        assert Decimal(str(detail.iloc[0]["差异金额"])) == Decimal("0")
+
     def test_missing_amount_column_raises_with_column_name(self) -> None:
         ledger = pd.DataFrame({"保单号": ["CL9900100"], "赔案号": ["C001"]})
         payment = _payment([{"保单号": "CL9900100", "赔案号": "C001", "实际赔付金额": 100.00}])
@@ -1213,6 +1259,35 @@ class TestKeyConfiguration:
 
         with pytest.raises(InvalidColumnError):
             crosscheck(ledger, payment)
+
+
+class TestAmountNormalization:
+    """金额写法归一：千分位与小数逗号要分开，不能一律删逗号"""
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("1,234.56", "1234.56"),
+            ("1,234", "1234"),
+            ("1,234,567", "1234567"),
+            ("¥1,234.56", "1234.56"),
+            ("1.234,56", "1234.56"),
+            ("1234,56", "1234.56"),
+            ("12,34", "12.34"),
+            ("1.234.567,89", "1234567.89"),
+            ("-1.234,56", "-1234.56"),
+        ],
+    )
+    def test_comma_styles_are_parsed(self, text: str, expected: str) -> None:
+        assert _to_decimal(text) == Decimal(expected)
+
+    def test_european_amount_matches_numeric_cell(self) -> None:
+        ledger = _ledger([{"保单号": "CL9900100", "赔案号": "C001", "实际赔付金额": "1.234,56"}])
+        payment = _payment([{"保单号": "CL9900100", "赔案号": "C001", "实际赔付金额": 1234.56}])
+
+        detail, _ = crosscheck(ledger, payment)
+
+        assert detail.iloc[0]["对账结果"] == RESULT_MATCHED
 
 
 class TestRowNumbers:
@@ -1396,6 +1471,23 @@ class TestDuplicateColumns:
             crosscheck(ledger, payment)
 
         assert excinfo.value.details["duplicated_columns"] == ["保单号"]
+
+    def test_duplicated_status_column_raises_duplicate_error(self) -> None:
+        """状态列重名时不拦，raw_row[名称] 会变成 Series 的 repr 混进告警"""
+        ledger = pd.DataFrame(
+            [["CL9900100", "C001", 100.00, "已结案", "退票"]],
+            columns=["保单号", "赔案号", "实际赔付金额", "案件状态", "案件状态"],
+        )
+        payment = _payment(
+            [{"保单号": "CL9900100", "赔案号": "C001", "实际赔付金额": 100.00, "案件状态": "成功"}]
+        )
+
+        with pytest.raises(DuplicateColumnError) as excinfo:
+            crosscheck(ledger, payment)
+
+        assert excinfo.value.details["duplicated_columns"] == ["案件状态"]
+        assert excinfo.value.details["side"] == "台账"
+        assert "案件状态" in str(excinfo.value)
 
 
 class TestDuplicateKeySemantics:

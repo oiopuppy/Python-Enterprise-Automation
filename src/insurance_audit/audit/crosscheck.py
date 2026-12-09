@@ -181,9 +181,24 @@ class _SideRow:
 # 取值归一
 # =============================================================================
 
+# 「1,234」「1,234,567」这种三位分组的千分位
+_THOUSANDS_COMMA = re.compile(r"[+-]?\d{1,3}(?:,\d{3})+")
+# 「1234,56」这种小数逗号（小数位 1~2 位，不可能是千分位分组）
+_DECIMAL_COMMA = re.compile(r"[+-]?\d+,\d{1,2}")
+
 
 def _to_decimal(value: Any) -> Optional[Decimal]:
-    """把单元格值转成 Decimal；空值/非数字/NaN/Infinity 一律返回 None"""
+    """把单元格值转成 Decimal；空值/非数字/NaN/Infinity 一律返回 None
+
+    千分位与小数点的写法各家不同，只按「有逗号就去掉」处理会把小数逗号读错
+    （实测 ``"1234,56"`` → 123456，差 100 倍），所以要按位置判断：
+
+    - 同时有 ``.`` 和 ``,``：后出现的那个是小数点，另一个是千分位
+      （``"1,234.56"`` → 1234.56；``"1.234,56"`` → 1234.56）；
+    - 只有 ``,``：三位分组按千分位去掉；``"1234,56"`` / ``"12,34"`` 这种小数位
+      不足三位的按小数逗号处理；
+    - 只有 ``.``：按小数点处理（与 Excel、英文习惯一致）。
+    """
     if value is None:
         return None
     if isinstance(value, float) and pd.isna(value):
@@ -194,7 +209,17 @@ def _to_decimal(value: Any) -> Optional[Decimal]:
     if text.lower() in _EMPTY_KEY_TEXTS:
         return None
     # 真实台账里常见「1,234.56」「¥1234.56」这类写法
-    text = text.replace(",", "").replace("，", "").lstrip("¥￥$")
+    text = text.replace("，", ",").lstrip("¥￥$").strip()
+    if "." in text and "," in text:
+        if text.rfind(",") > text.rfind("."):
+            text = text.replace(".", "").replace(",", ".")
+        else:
+            text = text.replace(",", "")
+    elif "," in text:
+        if _THOUSANDS_COMMA.fullmatch(text) or not _DECIMAL_COMMA.fullmatch(text):
+            text = text.replace(",", "")
+        else:
+            text = text.replace(",", ".")
     try:
         number = Decimal(text)
     except (InvalidOperation, ValueError):
@@ -298,6 +323,25 @@ def _format_key(key: Sequence[str], display: Sequence[str]) -> str:
 # =============================================================================
 
 
+def _reject_duplicated_columns(
+    df: pd.DataFrame,
+    columns: Sequence[str],
+    *,
+    side: str,
+) -> None:
+    """读到的列名重复时抛 DuplicateColumnError
+
+    同一列名出现两次时 ``df[name]`` 返回的是 DataFrame：金额拿到整列、状态拿到
+    Series 的 repr，最后只会变成一句看不懂的「金额不可用」或「未收录的状态写法」。
+    这属于表头问题，必须在一开始就点明。
+    """
+    duplicated = [name for name in columns if list(df.columns).count(name) > 1]
+    if duplicated:
+        raise DuplicateColumnError(
+            duplicated, identified_columns=[str(name) for name in df.columns], side=side
+        )
+
+
 def _require_columns(
     df: pd.DataFrame,
     columns: Sequence[str],
@@ -309,14 +353,7 @@ def _require_columns(
     ``identified_columns`` 必须取**这一侧**的实际列名：两侧是两份文件，
     拿台账的列去解释流水缺列，会让人以为文件里明明有该列。
     """
-    duplicated = [name for name in columns if list(df.columns).count(name) > 1]
-    if duplicated:
-        # 同一列名出现两次时 df[name] 返回 DataFrame：金额拿到整列、主键拿到的
-        # 是 Series 的 repr，最后只会变成一句看不懂的「金额不可用」。这属于
-        # 表头问题，必须在一开始就点明（实测原实现把整列文本塞进 issues）。
-        raise DuplicateColumnError(
-            duplicated, identified_columns=[str(name) for name in df.columns], side=side
-        )
+    _reject_duplicated_columns(df, columns, side=side)
     missing = [name for name in columns if name not in df.columns]
     if missing:
         raise InvalidColumnError(
@@ -707,6 +744,14 @@ def crosscheck(
         name for name in timeline_fields if name in ledger_df.columns and name in payment_df.columns
     ]
 
+    # 状态列与 timeline 列同样按列名取值，重名时同样会变成 Series；
+    # 主键与金额已由 _require_columns 检查过，这两类要单独兜住。
+    for side_name, frame in (("台账", ledger_df), ("流水", payment_df)):
+        extra_columns: list[str] = list(timeline_available)
+        if status_columns:
+            extra_columns.append(status_columns[0])
+        _reject_duplicated_columns(frame, extra_columns, side=side_name)
+
     ledger_rows, ledger_issues = _prepare_side(
         ledger_df,
         side="台账",
@@ -773,6 +818,22 @@ def crosscheck(
                 '建议在 profile 里写 timeline=["报案日期"] 这类字段。'
             )
 
+    if status_columns and timeline_available:
+        # timeline 列在，但组内部分记录没填：``_final_status`` 会整组退回文件行序，
+        # 结论同样受导出顺序影响，不能静默。
+        incomplete = sum(
+            1
+            for items in list(ledger_groups.values()) + list(payment_groups.values())
+            if len(items) > 1 and not all(row.timeline and all(row.timeline) for row in items)
+        )
+        if incomplete:
+            logger.warning(
+                "有 %s 组记录里 timeline 字段（%s）部分为空，这些组的状态比较退回文件行序，"
+                "导出顺序变化可能改变结论；请补齐这些字段。",
+                incomplete,
+                "、".join(timeline_available),
+            )
+
     # 先出台账的键，再出只在流水里出现的键，顺序稳定
     ordered_keys = list(ledger_groups)
     ordered_keys.extend(key for key in payment_groups if key not in ledger_groups)
@@ -812,14 +873,19 @@ def crosscheck(
         payment_amount = sum((item.amount for item in payment_items), start=Decimal("0.00"))
         diff = ledger_amount - payment_amount
         base_amount = ledger_amount if ledger_items else payment_amount
-        tolerance = tolerance_for(base_amount, absolute_tolerance, ratio_tolerance)
+        # 相对容差按金额的绝对值算：退款/冲正组的合计可能是负数，直接乘 ratio 会
+        # 得到负数并被 max() 丢掉，只剩绝对容差 —— 同量级的正负两组数据结论会相反
+        # （实测 +10000 vs +10005 判一致、-10000 vs -10005 判金额差）。
+        tolerance = tolerance_for(abs(base_amount), absolute_tolerance, ratio_tolerance)
 
         match_type = _match_type(len(ledger_items), len(payment_items))
         status_consistent: Optional[bool] = None
         note_parts: list[str] = []
 
         if ledger_items and payment_items:
-            if abs(diff) < tolerance:
+            # 金额完全相同永远算对上：容差为 0 时 ``abs(diff) < tolerance`` 会把
+            # 0 < 0 判成金额差，报「金额差超出容差 0」而差异金额是 0.00。
+            if diff == 0 or abs(diff) < tolerance:
                 result = RESULT_MATCHED
             else:
                 result = RESULT_AMOUNT_DIFF
